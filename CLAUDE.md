@@ -64,10 +64,19 @@ Environment variables (set in the MCP client's server entry):
   at 2.4 MS/s); a small jump only moves the VFO. `_tune_center` always approaches from below
   (jump to target − 4·fs, then up), learns that offset in `_approach_offset`, and corrects until
   the live centre is within 5% of fs. Never assume where the centre landed: read it.
-- **DC spike**: mask ±`DC_MASK_HZ` (12 kHz) around centre, and ignore the outer
-  `EDGE_FRACTION` (10%) of the band. `analyze_signal` retunes if a channel overlaps either.
-- **Memory**: keep captures short. Multi-second complex64 captures at 2.4 MS/s plus
-  spectrograms add up quickly.
+- **DC spike**: `_band_exclusions` masks the measured DC hump (`dsp.dc_extent`, at least
+  `DC_MASK_HZ` = 12 kHz, at most 150 kHz) and the outer `EDGE_FRACTION` (10%) of the band.
+  The E4000's hump has skirts to ~±50 kHz that otherwise read as steady 10 kHz signals beside
+  every centre. `analyze_signal` retunes if a channel overlaps the fixed 12 kHz mask or an edge.
+- **SDR++ recorder crash**: rigctl `\recorder_start/stop` flips a recorder's `recording` flag
+  off the UI thread; its menu calls `beginDisabled()`/`endDisabled()` on two separate reads of
+  that flag, so an expanded recorder menu can abort SDR++ (ImGui item-flag assertion).
+  `setup_sdrpp.py` collapses those menus. An empty rigctl reply means SDR++ is starting, busy or
+  hung; `Rigctl.cmd` raises on it.
+- **Memory**: full-band captures (`_capture`) sit in RAM at ~19 MB/s plus several times that
+  while processing, so they're capped at `MAX_CAPTURE_S` (10 s). Anything long and
+  single-channel must stream: `_channel` feeds `IQStream` chunks through `dsp.ChannelStream`
+  and only keeps the decimated output. A 90 s one-shot capture once OOM'd the host.
 - **Frequency Manager export** refuses while SDR++ is running, because SDR++ overwrites its config on exit.
   Mode ids: NFM 0, WFM 1, AM 2, DSB 3, USB 4, CW 5, LSB 6, RAW 7.
 - **Decoders**: multimon-ng takes raw s16le audio at 22050 Hz. rtl_433 takes `cu8` IQ at 250 kS/s

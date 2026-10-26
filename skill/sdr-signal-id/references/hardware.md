@@ -16,7 +16,8 @@ If unsure of the tuner, SDR++'s log on source start prints the tuner type.
 
 ## Gain
 
-- Gain 0 means minimum gain: weak signals will be missing. Typical good starting point is
+- SDR++ stores RTL gain as a gain-table *index*, not dB (`sdr_status` shows `gain_db`; on the
+  E4000 index 12 = 34 dB). Index 0 means minimum gain: weak signals will be missing. Typical good starting point is
   ~30–40 dB on the E4000 slider, then adjust: raise until the noise floor rises a few dB with no
   signal present, stop before strong signals sprout copies (overload). `sdr_status` warns about
   ADC clipping.

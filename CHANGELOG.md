@@ -1,5 +1,36 @@
 # Changelog
 
+## 2026-10-26
+
+### Fixed
+- The DC mask now follows the measured zero-IF DC/LO-leakage hump (`dsp.dc_extent`, 12–150 kHz)
+  instead of a fixed ±12 kHz. On the E4000 the hump's skirts reach about ±50 kHz and showed up
+  as steady ~10 kHz "signals" either side of every sweep step centre. `band_sweep` lists the
+  masked slices in `dc_masked_mhz`; `spectrum_snapshot` reports `dc_masked_hz`.
+- An empty rigctl reply (SDR++ starting up, busy or hung) raises a clear `SdrppError` instead of
+  `IndexError: list index out of range` from `sdr_status`, `band_sweep` and friends.
+- `sdr_launch` writes SDR++'s console output to `sdrpp.log` in the data folder (it went to
+  `/dev/null`, so crashes left no trace), reaps the process when it exits, and reports a startup
+  crash. `is_running` ignores zombie processes, which used to make a crashed SDR++ look alive.
+- `setup_sdrpp.py` collapses the Recorder and Center Probe menus and sets the Rigctl Server's
+  VFO to "Radio" if it is blank. Rigctl toggles the probe recorder from its network thread; the
+  recorder menu reads its `recording` flag twice per frame, and a flip in between unbalances
+  ImGui's item-flag stack and aborts SDR++. A blank VFO made rigctl call an unnamed module
+  interface ("Tried to call unknown module interface").
+
+## 2026-10-25
+
+### Fixed
+- Long `decode` / `record_audio` / `record_iq` runs no longer exhaust RAM. They held the whole
+  2.4 MS/s baseband in memory (a 90 s APRS decode was ~2 GB raw and >10 GB while processing,
+  enough to take down a 14 GB laptop). `_channel` now streams 1 s chunks through
+  `dsp.ChannelStream` (mixer phase, filter state and decimation phase carried across chunks);
+  a 90 s decode peaks around 400 MB.
+- `capture_iq` no longer makes two extra full-size copies of the raw buffer.
+- One-shot full-band captures (`spectrum_snapshot`, `analyze_signal`) are capped at 10 s.
+- `sdr_status` labels the RTL `gain` as SDR++'s gain-table index and adds `gain_db` (E4000 and
+  R820T tables); the bare index (12 = 34 dB on the E4000) was easy to misread as dB.
+
 ## 2026-10-19
 
 ### Added

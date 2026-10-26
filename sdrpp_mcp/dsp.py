@@ -48,6 +48,30 @@ def _runs(mask: np.ndarray):
     return list(zip(np.where(d == 1)[0], np.where(d == -1)[0]))  # [start, stop)
 
 
+def dc_extent(f, frames, min_hz=12e3, max_hz=150e3, rise_db=2.0) -> float:
+    """Half-width of the zero-IF DC/LO-leakage hump: how far either side of centre the
+    smoothed average spectrum stays `rise_db` above the baseline just outside it. On the E4000
+    the hump has skirts out to ~±50 kHz that read as steady 10 kHz "signals" either side of
+    every centre, so a fixed few-kHz mask isn't enough. Clamped to [min_hz, max_hz]."""
+    binw = f[1] - f[0]
+    avg_db = db(frames.mean(axis=0))
+    k = max(1, int(2e3 / binw))
+    sm = np.convolve(avg_db, np.ones(2 * k + 1) / (2 * k + 1), mode="same")
+    ring = (np.abs(f) > max_hz) & (np.abs(f) < 2 * max_hz)
+    if not ring.any():
+        return min_hz
+    base = float(np.median(sm[ring]))
+    i0 = int(np.argmin(np.abs(f)))
+    lim = int(max_hz / binw)
+    ext = 0
+    for step in (1, -1):
+        n = 0
+        while n < lim and 0 <= i0 + step * (n + 1) < len(sm) and sm[i0 + step * (n + 1)] > base + rise_db:
+            n += 1
+        ext = max(ext, n)
+    return float(np.clip((ext + 1) * binw, min_hz, max_hz))
+
+
 def detect(f, frames, threshold_db=8.0, min_width_hz=0.0, merge_gap_hz=None,
            exclude=None):
     """Find signals in a spectrogram. Detects on max-hold so bursts are caught,
@@ -127,6 +151,33 @@ def extract(iq: np.ndarray, fs: float, offset_hz: float, bandwidth_hz: float,
         y = signal.lfilter(taps, 1, x)[::d] if d > 1 else signal.lfilter(taps, 1, x)
         rate = fs / d
     return y.astype(np.complex64), rate
+
+
+class ChannelStream:
+    """Chunk-by-chunk first stage of `extract`: mix `offset_hz` to DC, low-pass and decimate,
+    carrying mixer phase, filter state and decimation phase across chunks, so a long capture
+    never has to sit in memory at the full baseband rate. `pass_hz` is the widest bandwidth a
+    later stage will need; the output rate is at least 2.5x that."""
+
+    def __init__(self, fs: float, offset_hz: float, pass_hz: float):
+        self.fs, self.offset_hz = fs, offset_hz
+        self.d = max(1, int(fs // (2.5 * pass_hz)))
+        self.rate = fs / self.d
+        self.taps = signal.firwin(8 * self.d + 1, pass_hz * 0.6, fs=fs).astype(np.float32)
+        self.zi = np.zeros(len(self.taps) - 1, np.complex64)
+        self.n0 = 0
+        self.skip = 0  # samples to drop at the start of the next chunk to keep every d-th
+
+    def push(self, iq: np.ndarray) -> np.ndarray:
+        ph = (-2 * np.pi * self.offset_hz / self.fs) * np.arange(len(iq), dtype=np.float64)
+        ph += -2 * np.pi * self.offset_hz / self.fs * self.n0
+        x = iq * np.exp(1j * (ph % (2 * np.pi))).astype(np.complex64)
+        del ph
+        self.n0 += len(iq)
+        y, self.zi = signal.lfilter(self.taps, 1, x, zi=self.zi)
+        out = y[self.skip::self.d].astype(np.complex64)
+        self.skip = (self.skip - len(y)) % self.d
+        return out
 
 
 def resample_real(x: np.ndarray, fs: float, out_rate: float) -> np.ndarray:

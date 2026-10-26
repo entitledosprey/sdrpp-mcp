@@ -48,6 +48,11 @@ tuner, 2.4 MS/s).
 `setup_sdrpp.py` configures all three. Run it with SDR++ **closed**. It backs up each changed
 file next to the original as `*.json.bak-<time>`.
 
+Keep the **Recorder** and **Center Probe** menus in SDR++'s sidebar collapsed (the setup script
+collapses them). Rigctl starts and stops the probe from a background thread, and if a recorder
+menu is being drawn at that moment SDR++ can abort with an ImGui `PushItemFlag/PopItemFlag`
+assertion.
+
 ## Install
 
 Requires Python ≥ 3.10 and SDR++ 1.2+ (nightly builds include the IQ Exporter).
@@ -108,7 +113,7 @@ map onto the tools:
 | Tool | Purpose |
 |---|---|
 | `sdr_status` | SDR++ running? rigctl/IQ reachable, centre, rate, gain, clipping, installed decoders |
-| `sdr_launch` | start SDR++ (optionally with `--autostart`) |
+| `sdr_launch` | start SDR++ (optionally with `--autostart`); its console log goes to `sdrpp.log` in the data folder |
 | `sdr_tune` | set VFO frequency, mode, bandwidth |
 | `sdr_power` | start/stop the source |
 | `spectrum_snapshot` | detect signals in the current passband, returns a waterfall image |
@@ -144,6 +149,7 @@ writes there too):
 - `captures/`: WAV and IQ recordings
 - `center-probe/`: temporary probe files
 - `logbook.db`: the logbook
+- `sdrpp.log`: SDR++'s console output when started with `sdr_launch`
 
 ## Other tools
 

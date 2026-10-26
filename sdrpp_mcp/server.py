@@ -148,7 +148,13 @@ def _keep_vfo():
             rig.set_freq(original)
 
 
+MAX_CAPTURE_S = 10.0  # full-band captures are held in RAM (~19 MB/s at 2.4 MS/s, x5+ processing)
+
+
 def _capture(seconds):
+    if seconds > MAX_CAPTURE_S:
+        raise ValueError(f"full-band captures are limited to {MAX_CAPTURE_S:g} s to bound memory; "
+                         "use decode/record_audio/watch_channel for long single-channel listening")
     st = _state_or_fail()
     iq, measured = sdrpp.capture_iq(seconds, st["sample_rate"])
     if len(iq) < 1024:
@@ -156,9 +162,12 @@ def _capture(seconds):
     return st, iq, measured
 
 
-def _band_exclusions(f, fs):
+def _band_exclusions(f, fs, frames=None):
+    """Offset ranges to ignore: filter roll-off at the edges and the DC hump (measured from
+    `frames` when given, else the fixed DC_MASK_HZ). Returns (exclusions, dc_half_width_hz)."""
     edge = fs * (0.5 - EDGE_FRACTION)
-    return [(f[0], -edge), (edge, f[-1]), (-DC_MASK_HZ, DC_MASK_HZ)]
+    dc = dsp.dc_extent(f, frames, min_hz=DC_MASK_HZ) if frames is not None else DC_MASK_HZ
+    return [(f[0], -edge), (edge, f[-1]), (-dc, dc)], dc
 
 
 def _detections_to_rows(dets, center, top):
@@ -219,8 +228,9 @@ def sdr_status() -> dict:
 
 @mcp.tool()
 def sdr_launch(autostart: bool = True) -> str:
-    """Start SDR++ if it isn't running (autostart=True also starts the SDR source)."""
-    return sdrpp.launch(autostart)
+    """Start SDR++ if it isn't running (autostart=True also starts the SDR source). Its console
+    log is written to sdrpp.log in the data folder."""
+    return sdrpp.launch(autostart, DATA / "sdrpp.log")
 
 
 @mcp.tool()
@@ -260,7 +270,8 @@ def spectrum_snapshot(seconds: float = 1.0, threshold_db: float = 8.0, fft_size:
     st, iq, measured = _capture(seconds)
     fs, c = st["sample_rate"], st["center_hz"]
     f, t, s = dsp.spectrogram(iq, fs, fft_size)
-    dets, floor = dsp.detect(f, s, threshold_db, exclude=_band_exclusions(f, fs))
+    excl, dc = _band_exclusions(f, fs, s)
+    dets, floor = dsp.detect(f, s, threshold_db, exclude=excl)
     rows = _detections_to_rows(dets, c, top)
     png = _stamp(c, "snapshot", "png")
     plots.waterfall(png, f + c, t, s, floor,
@@ -270,8 +281,9 @@ def spectrum_snapshot(seconds: float = 1.0, threshold_db: float = 8.0, fft_size:
         "center": fmt(c), "sample_rate": fs, "measured_rate": round(measured),
         "bin_hz": round(f[1] - f[0], 1), "noise_floor_db": round(floor, 1),
         "signals": rows, "image": str(png),
-        "note": "Band edges and ±12 kHz around centre are masked. Narrow steady carriers at round "
-                "MHz multiples are often RTL-SDR spurs.",
+        "dc_masked_hz": round(dc),
+        "note": f"Band edges and ±{dc/1e3:.0f} kHz around centre (DC hump) are masked. Narrow steady "
+                "carriers at round MHz multiples are often RTL-SDR spurs.",
     }
     return [summary, Image(path=str(png))]
 
@@ -292,7 +304,7 @@ def band_sweep(start: str, stop: str, dwell_s: float = 0.5, threshold_db: float 
     if steps > 200:
         raise ValueError(f"{steps} steps needed; narrow the range (usable {usable/1e6:.2f} MHz per step)")
     all_f, all_avg, all_max, found = [], [], [], []
-    floors, covered = [], []
+    floors, covered, dc_masked = [], [], []
     try:
         for i in range(steps):
             target = lo_hz + usable * (i + 0.5)
@@ -301,9 +313,11 @@ def band_sweep(start: str, stop: str, dwell_s: float = 0.5, threshold_db: float 
             c = st["center_hz"]
             covered.append((c - usable / 2, c + usable / 2))
             f, t, s = dsp.spectrogram(iq, fs, fft_size)
-            dets, floor = dsp.detect(f, s, threshold_db, exclude=_band_exclusions(f, fs))
+            excl, dc = _band_exclusions(f, fs, s)
+            dets, floor = dsp.detect(f, s, threshold_db, exclude=excl)
             floors.append(floor)
-            keep = (np.abs(f) <= usable / 2) & (np.abs(f) > DC_MASK_HZ)
+            dc_masked.append((c - dc, c + dc))
+            keep = (np.abs(f) <= usable / 2) & (np.abs(f) > dc)
             all_f.append(f[keep] + c)
             all_avg.append(dsp.db(s.mean(axis=0))[keep])
             all_max.append(dsp.db(s.max(axis=0))[keep])
@@ -347,6 +361,7 @@ def band_sweep(start: str, stop: str, dwell_s: float = 0.5, threshold_db: float 
                      marks=[(r["freq_mhz"] * 1e6, f"{r['freq_mhz']:.3f}") for r in rows[:25]])
     return [{"range": f"{fmt(lo_hz)} – {fmt(hi_hz)}", "steps": steps, "signals": rows,
              "image": str(png), "restored_vfo": fmt(original),
+             "dc_masked_mhz": [f"{a/1e6:.3f}–{b/1e6:.3f}" for a, b in dc_masked],
              **({"not_covered": gaps} if gaps else {})}, Image(path=str(png))]
 
 
@@ -457,12 +472,26 @@ def _analyze(frequency, bandwidth_hz, seconds, tune_vfo):
 # ---------------------------------------------------------------- tools: recording & decoding
 
 
+CHANNEL_CHUNK_S = 1.0
+
+
 def _channel(hz, bw, seconds, out_rate=None):
+    """Stream `seconds` of one channel. Chunks are decimated as they arrive, so memory scales
+    with the channel rate, not the 2.4 MS/s baseband (a 90 s full-band capture is ~2 GB raw
+    and several times that while processing)."""
     with _keep_vfo():
         st, _ = _ensure_in_band(hz, margin_hz=bw / 2)
-        st, iq, _ = _capture(seconds)
-    x, rate = dsp.extract(iq, st["sample_rate"], hz - st["center_hz"], bw, out_rate)
-    return x, rate
+        fs = st["sample_rate"]
+        cs = dsp.ChannelStream(fs, hz - st["center_hz"], max(bw, out_rate or 0))
+        parts, need = [], int(seconds * fs)
+        with sdrpp.IQStream(CHANNEL_CHUNK_S, fs) as stream:
+            stream.get()  # first chunk may predate the retune settling
+            while cs.n0 < need:
+                _, iq = stream.get()
+                parts.append(cs.push(iq[:need - cs.n0]))
+                del iq
+    x = np.concatenate(parts) if parts else np.zeros(0, np.complex64)
+    return dsp.extract(x, cs.rate, 0.0, bw, out_rate)
 
 
 DEFAULT_BW = {"FM": 12500, "NFM": 12500, "WFM": 200000, "AM": 10000, "DSB": 10000,

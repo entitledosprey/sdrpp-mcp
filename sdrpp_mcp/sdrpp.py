@@ -45,27 +45,36 @@ def read_json(name: str) -> dict:
 
 
 def is_running() -> bool:
-    return subprocess.run(["pgrep", "-x", "sdrpp"], capture_output=True).returncode == 0
+    # -r: skip zombies (a crashed SDR++ we launched shows as "Z" until reaped)
+    return subprocess.run(["pgrep", "-x", "-r", "R,S,D,T,I", "sdrpp"], capture_output=True).returncode == 0
 
 
-def launch(autostart: bool = True) -> str:
+def launch(autostart: bool = True, log_path: Path | None = None) -> str:
+    """Start SDR++ detached. Its console output goes to `log_path` (SDR++ prints the reason
+    when it aborts, e.g. an ImGui assertion), and a daemon thread reaps it on exit so a crash
+    doesn't leave a zombie that still looks like a running sdrpp."""
     if is_running():
         return "SDR++ is already running."
     exe = shutil.which("sdrpp")
     if not exe:
         raise SdrppError("sdrpp executable not found on PATH")
     args = [exe] + (["--autostart"] if autostart else [])
-    subprocess.Popen(
-        args,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    out = open(log_path, "w") if log_path else subprocess.DEVNULL
+    try:
+        proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+    finally:
+        if log_path:
+            out.close()  # the child keeps its own descriptor
+    threading.Thread(target=proc.wait, daemon=True).start()
     for _ in range(40):
         time.sleep(0.25)
+        if proc.poll() is not None:
+            raise SdrppError(f"sdrpp exited at startup (code {proc.returncode})"
+                             + (f"; see {log_path}" if log_path else ""))
         if is_running():
-            return "SDR++ launched" + (" with the source started." if autostart else ".")
+            return ("SDR++ launched" + (" with the source started." if autostart else ".")
+                    + (f" Log: {log_path}" if log_path else ""))
     raise SdrppError("sdrpp did not start")
 
 
@@ -100,7 +109,20 @@ def radio_state() -> dict:
         if sr:
             state["sample_rate"] = float(sr) / max(state["decimation"], 1)
         state["gain"] = {k: d[k] for k in ("gain", "tunerAgc", "rtlAgc", "biasT", "ppm", "directSampling") if k in d}
+        if source == "RTL-SDR" and isinstance(d.get("gain"), int):
+            # SDR++ stores the RTL gain as an index into the tuner's gain table, not dB.
+            i = d["gain"]
+            state["gain"]["gain_is_index"] = True
+            state["gain"]["gain_db"] = {t: tbl[i] for t, tbl in RTL_GAIN_TABLES_DB.items() if i < len(tbl)}
     return state
+
+
+RTL_GAIN_TABLES_DB = {  # librtlsdr gain steps per tuner
+    "E4000": [-1.0, 1.5, 4.0, 6.5, 9.0, 11.5, 14.0, 16.5, 19.0, 21.5, 24.0, 29.0, 34.0, 42.0],
+    "R820T/R828D": [0.0, 0.9, 1.4, 2.7, 3.7, 7.7, 8.7, 12.5, 14.4, 15.7, 16.6, 19.7, 20.7, 22.9,
+                    25.4, 28.0, 29.7, 32.8, 33.8, 36.4, 37.2, 38.6, 40.2, 42.1, 43.4, 43.9, 44.5,
+                    48.0, 49.6],
+}
 
 
 def iq_config() -> dict:
@@ -183,10 +205,22 @@ class Rigctl:
                 f"rigctl server not reachable on {self.host}:{self.port} ({e}). "
                 "In SDR++ open the 'Rigctl Server' menu and press Start (or enable 'Listen on startup')."
             ) from e
-        return data.decode(errors="replace").strip()
+        reply = data.decode(errors="replace").strip()
+        if not reply:
+            # Every SDR++ rigctl reply is non-empty (at least "RPRT n"); silence means the
+            # server accepted the connection but SDR++'s UI thread is busy, starting or hung.
+            raise SdrppError(
+                f"rigctl on {self.host}:{self.port} accepted {line.split()[0]!r} but SDR++ sent no reply "
+                "(still starting, busy, or hung). Wait a few seconds; if it persists, restart SDR++."
+            )
+        return reply
 
     def get_freq(self) -> float:
-        return float(self.cmd("f").splitlines()[0])
+        r = self.cmd("f")
+        try:
+            return float(r.splitlines()[0])
+        except ValueError:
+            raise SdrppError(f"unexpected rigctl frequency reply: {r!r}") from None
 
     def set_freq(self, hz: float) -> None:
         r = self.cmd(f"F {int(round(hz))}")
@@ -261,14 +295,15 @@ def capture_iq(seconds: float, sample_rate: float, discard_s: float = 0.05) -> t
     except (socket.timeout, OSError) as e:
         raise _iq_error(e, host, port) from e
     got -= got % bytes_per_sample
-    iq = _to_complex(buf[:got], dtype, scale)
+    iq = _to_complex(view[:got], dtype, scale)
+    del view, buf
     measured = len(iq) / elapsed if elapsed > 0 else sample_rate
     skip = int(discard_s * sample_rate)
     return iq[skip:], measured
 
 
-def _to_complex(raw: bytes | bytearray, dtype, scale) -> np.ndarray:
-    x = np.frombuffer(bytes(raw), dtype=dtype).astype(np.float32)
+def _to_complex(raw: bytes | bytearray | memoryview, dtype, scale) -> np.ndarray:
+    x = np.frombuffer(raw, dtype=dtype).astype(np.float32)  # astype copies; no bytes() copy
     if scale != 1.0:
         x /= scale
     return x.view(np.complex64)

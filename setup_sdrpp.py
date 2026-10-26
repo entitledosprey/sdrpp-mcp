@@ -3,7 +3,8 @@
 
 - adds an "IQ Exporter" module instance (Baseband, TCP server, float32, localhost:4533)
 - adds a "Center Probe" baseband recorder the Rigctl Server can trigger
-- makes the Rigctl Server listen on startup (localhost:4532)
+- makes the Rigctl Server listen on startup (localhost:4532) and control the "Radio" VFO
+- collapses the recorder menus (see RECORDER_MENUS)
 Backups of every changed file are written next to it.
 """
 
@@ -17,6 +18,11 @@ from pathlib import Path
 CONF = Path.home() / ".config/sdrpp"
 IQ_PORT = 4533
 PROBE_NAME = "Center Probe"
+# Rigctl starts and stops the probe from its network thread. Recorder menus read their
+# "recording" flag twice per frame (disable / re-enable widgets), so a flip in between leaves
+# ImGui's item-flag stack unbalanced and SDR++ aborts on an assertion. A collapsed menu isn't
+# drawn, which closes the window for that race.
+RECORDER_MENUS = (PROBE_NAME, "Recorder")
 PROBE_DIR = Path(os.environ.get("SDRPP_MCP_DATA", Path.home() / ".local/share/sdrpp-mcp")) / "center-probe"
 
 
@@ -34,7 +40,7 @@ def save(name, data):
 
 
 def main():
-    if subprocess.run(["pgrep", "-x", "sdrpp"], capture_output=True).returncode == 0:
+    if subprocess.run(["pgrep", "-x", "-r", "R,S,D,T,I", "sdrpp"], capture_output=True).returncode == 0:
         sys.exit("SDR++ is running. Close it first (it overwrites its config on exit).")
 
     cfg = load("config")
@@ -50,6 +56,21 @@ def main():
         inst[PROBE_NAME] = {"enabled": True, "module": "recorder"}
         save("config", cfg)
         print(f"Added {PROBE_NAME} recorder instance.")
+    menus = cfg.setdefault("menuElements", [])
+    changed = False
+    for name in RECORDER_MENUS:
+        if name not in inst:
+            continue
+        m = next((m for m in menus if m.get("name") == name), None)
+        if m is None:
+            menus.append({"name": name, "open": False})
+            changed = True
+        elif m.get("open", True):
+            m["open"] = False
+            changed = True
+    if changed:
+        save("config", cfg)
+        print(f"Collapsed menus {', '.join(n for n in RECORDER_MENUS if n in inst)} (avoids a recorder UI crash).")
     PROBE_DIR.mkdir(parents=True, exist_ok=True)
     rec = load("recorder_config")
     p = rec.setdefault(PROBE_NAME, {})
@@ -62,7 +83,7 @@ def main():
     rig = load("rigctl_server_config")
     r = rig.setdefault("Rigctl Server", {})
     want_r = {"autoStart": True, "host": "localhost", "port": r.get("port", 4532), "tuning": True,
-              "recording": True, "recorder": PROBE_NAME}
+              "recording": True, "recorder": PROBE_NAME, "vfo": r.get("vfo") or "Radio"}
     if any(r.get(k) != v for k, v in want_r.items()):
         r.update(want_r)
         save("rigctl_server_config", rig)
