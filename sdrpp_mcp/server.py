@@ -683,7 +683,9 @@ def watch_channel(frequency: str, bandwidth_hz: float = 62500, minutes: float = 
     events, to_decode, best, floors = [], [], None, []
     frame_s = WATCH_FRAME / rate
     with _keep_vfo():
-        st, _ = _ensure_in_band(hz, margin_hz=bw * 2)
+        # room for the neighbouring spectrum, capped so a wide channel still fits the passband
+        margin = min(bw * 2, _state_or_fail()["sample_rate"] / 6)
+        st, _ = _ensure_in_band(hz, margin_hz=margin)
         fs, c = st["sample_rate"], st["center_hz"]
         t_start = time.time()
         t_end = t_start + minutes * 60

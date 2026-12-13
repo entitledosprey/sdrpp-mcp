@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- `watch_channel` failed with "Could not bring ... into the passband" for channels wider than
+  240 kHz at 2.4 MS/s, including Meshtastic LongFast (250 kHz). Its passband margin is now capped
+  at a sixth of the sample rate.
+
 ## 2026-10-26
 
 ### Fixed
